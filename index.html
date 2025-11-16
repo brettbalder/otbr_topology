@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Thread Topology</title>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+
+    <style>
+        body {
+            margin: 0;
+            font-family: sans-serif;
+            background: #111;
+            color: #eee;
+            overflow: hidden;
+        }
+
+        svg {
+            width: 100vw;
+            height: 100vh;
+        }
+
+        /* Node colors */
+        .router { fill: #4da3ff; }     /* blue */
+        .leader { fill: #4da3ff; }     /* leader = blue */
+        .br     { fill: #ff9500; }     /* orange */
+        .child  { fill: #7CFC00; }     /* green */
+
+        circle {
+            stroke: #fff;
+            stroke-width: 1.2px;
+        }
+
+        line {
+            stroke: #aaa;
+            opacity: 0.8;
+        }
+
+        .lqi-label {
+            fill: #ddd;
+            font-size: 10px;
+            pointer-events: none;
+        }
+
+        #refresh-btn {
+            position: absolute;
+            top: 12px;
+            right: 12px;
+            padding: 8px 14px;
+            background: #333;
+            color: #eee;
+            border-radius: 6px;
+            cursor: pointer;
+            border: 1px solid #666;
+            user-select: none;
+            z-index: 5;
+        }
+
+        #refresh-btn:hover {
+            background: #444;
+        }
+
+        /* Tooltip */
+        #tooltip {
+            position: absolute;
+            background: rgba(20,20,20,0.9);
+            padding: 8px 10px;
+            border-radius: 6px;
+            border: 1px solid #666;
+            color: #eee;
+            font-size: 12px;
+            pointer-events: none;
+            display: none;
+            z-index: 10;
+        }
+    </style>
+</head>
+
+<body>
+
+<div id="refresh-btn">Refresh</div>
+<div id="tooltip"></div>
+<svg></svg>
+
+<script>
+const API_URL = "http://192.168.0.20:8887/topology";
+
+document.getElementById("refresh-btn").onclick = () => load(true);
+
+async function load(force = false) {
+    if (force) d3.select("svg").selectAll("*").remove();
+
+    const data = await fetch(API_URL).then(r => r.json());
+    const { routers, children, links } = data;
+
+    // ---- Build node map ----
+    const nodeMap = {};
+
+    // Add routers (initially assigned router role)
+    routers.forEach(r => {
+        nodeMap[r.rloc16] = {
+            id: r.rloc16,
+            role: "router",
+            ext_mac: r.ext_mac
+        };
+    });
+
+    // Meshdiag ID -> RLOC16 mapping
+    const idMap = {};
+    routers.forEach(r => idMap[r.id] = r.rloc16);
+
+    // Apply role info from meshdiag links
+    links.forEach(l => {
+        const rloc = idMap[l.id];
+        if (!rloc || !nodeMap[rloc]) return;
+
+        if (l.role === "br") nodeMap[rloc].role = "br";
+        else if (l.role === "leader") nodeMap[rloc].role = "leader";
+        else nodeMap[rloc].role = "router";
+    });
+
+    // Add children
+    children.forEach(c => {
+        nodeMap[c.childId] = {
+            id: c.childId,
+            role: "child",
+            parent: c.parent,
+            lqi: c.lqi
+        };
+    });
+
+    const nodes = Object.values(nodeMap);
+
+    // ---- Build edges from Links table only ----
+    const edges = [];
+	
+	links.forEach(r => {
+		const src = idMap[r.id];
+		if (!src) return;
+
+		["1-links", "2-links", "3-links"].forEach(level => {
+			(r[level] || []).forEach(dstMesh => {
+				const dst = idMap[dstMesh];
+				if (!dst) return;
+
+				edges.push({
+					source: src,
+					target: dst,
+					lqi_src_dst: level[0]
+				});
+			});
+		});
+	});
+
+    // Add child edges
+    children.forEach(c => {
+        edges.push({
+            source: c.parent,
+            target: c.childId,
+            lqi_src_dst: c.lqi
+        });
+    });
+
+    // ---- D3 Setup ----
+    const svg = d3.select("svg");
+    const g = svg.append("g");
+
+    // Zoom/pan
+    svg.call(
+        d3.zoom()
+            .scaleExtent([0.2, 3])
+            .on("zoom", e => g.attr("transform", e.transform))
+    );
+
+    // Draw edges
+    const link = g.append("g")
+        .selectAll("line")
+        .data(edges)
+        .enter().append("line");
+
+    // LQI labels
+    const linkLabels = g.append("g")
+        .selectAll("g")
+        .data(edges)
+        .enter()
+        .append("g");
+
+    linkLabels.append("text")
+        .attr("class", "lqi-label")
+        .attr("dy", d => d.source > d.target ? 10 : -3)
+        .text(d => d.lqi_src_dst ?? "");
+
+    // Nodes
+    const node = g.append("g")
+        .selectAll("g")
+        .data(nodes)
+        .enter().append("g")
+        .attr("class", "node")
+        .call(drag());
+
+    node.append("circle")
+        .attr("r", 12)
+        .attr("class", d => d.role)
+        .on("mouseover", showTooltip)
+        .on("mouseleave", hideTooltip);
+
+    node.append("text")
+        .attr("dx", 14)
+        .attr("dy", 5)
+        .text(d => d.id)
+        .style("fill", "#ccc")
+        .style("font-size", "10px");
+
+    const sim = d3.forceSimulation(nodes)
+        .force("link", d3.forceLink(edges).id(d => d.id).distance(80))
+        .force("charge", d3.forceManyBody().strength(-380))
+        .force("center", d3.forceCenter(window.innerWidth / 2, window.innerHeight / 2))
+        .on("tick", ticked);
+
+    function ticked() {
+        link
+            .attr("x1", d => d.source.x)
+            .attr("y1", d => d.source.y)
+            .attr("x2", d => d.target.x)
+            .attr("y2", d => d.target.y);
+
+		linkLabels
+			.attr("transform", d => {
+				const x1 = d.source.x;
+				const y1 = d.source.y;
+				const x2 = d.target.x;
+				const y2 = d.target.y;
+
+				const midX = (x1 + x2) / 2;
+				const midY = (y1 + y2) / 2;
+
+				// Angle of the line in degrees
+				const angle = Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI;
+
+				return `translate(${midX},${midY}) rotate(${angle})`;
+			});
+
+		// Adjust the vertical offset inside the rotated group
+		linkLabels.selectAll("text")
+			.attr("dy", d => d.source > d.target ? 10 : -3)
+			.attr("text-anchor", "middle");
+
+
+        node.attr("transform", d => `translate(${d.x},${d.y})`);
+    }
+
+    function drag() {
+        return d3.drag()
+            .on("start", (e, d) => {
+                if (!e.active) sim.alphaTarget(0.3).restart();
+                d.fx = d.x;
+                d.fy = d.y;
+            })
+            .on("drag", (e, d) => {
+                d.fx = e.x;
+                d.fy = e.y;
+            })
+            .on("end", (e, d) => {
+                if (!e.active) sim.alphaTarget(0);
+                d.fx = null;
+                d.fy = null;
+            });
+    }
+
+    const tooltip = document.getElementById("tooltip");
+
+    function showTooltip(e, d) {
+        tooltip.style.display = "block";
+        tooltip.style.left = (e.pageX + 12) + "px";
+        tooltip.style.top = (e.pageY + 12) + "px";
+
+        tooltip.innerHTML = `
+            <b>${d.role.toUpperCase()}</b><br>
+            ID: ${d.id}<br>
+            ${d.ext_mac ? `MAC: ${d.ext_mac}<br>` : ""}
+        `;
+    }
+
+    function hideTooltip() {
+        tooltip.style.display = "none";
+    }
+}
+
+load();
+</script>
+</body>
+</html>
